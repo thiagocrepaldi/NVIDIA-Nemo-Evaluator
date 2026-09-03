@@ -1,0 +1,101 @@
+---
+title: "Distribute Extensions as Plugins"
+description: "Ship scorers, environments, and benchmark suites as installable packages that register automatically."
+position: 5
+---
+
+`@benchmark` + `@scorer` let you define a benchmark in a local `.py` file that you
+pass with `--bench`. Plugins take the next step: an **installed package** can
+advertise its scorers, environments, and benchmark directories so they register
+**automatically**, with no `--bench` path and no edits to NeMo Evaluator.
+
+This mirrors how model backends, metrics, and task suites are distributed for other
+evaluation harnesses: declare an entry point in your package's `pyproject.toml`, and
+the component becomes available by name once the package is `pip install`ed.
+
+## Entry-point groups
+
+| You want to distribute | Entry-point group | Resolved by |
+| --- | --- | --- |
+| A named **scorer** | `nemo_evaluator.scorers` | scorer name in a benchmark's `scoring` |
+| A **benchmark/environment** (self-registering module) | `nemo_evaluator.environments` | benchmark `name` |
+| A **directory of benchmark `.py` files** | `nemo_evaluator.benchmark_dirs` | benchmark `name` |
+
+All discovery is **lazy** (on first lookup) and runs **once per process**. Built-in
+names always win on collision, and a single broken plugin is logged and skipped
+rather than breaking discovery for everything else.
+
+## Scorers
+
+Register a scorer with the `@register_scorer` decorator:
+
+```python
+# my_pkg/scoring.py
+from nemo_evaluator.scoring import register_scorer
+from nemo_evaluator import ScorerInput
+
+@register_scorer("my_exact")
+def my_exact(sample: ScorerInput) -> dict:
+    return {"correct": sample.response.strip() == str(sample.target).strip()}
+```
+
+Advertise it in your package:
+
+```toml
+# pyproject.toml
+[project.entry-points."nemo_evaluator.scorers"]
+my_exact = "my_pkg.scoring:my_exact"
+```
+
+After `pip install my_pkg`, any benchmark can reference `my_exact` by name. Built-in
+scorers (`exact_match`, `fuzzy_match`, …) cannot be overridden.
+
+## Environments (self-registering modules)
+
+Point the entry point at a module whose import runs `@register` / `@benchmark`:
+
+```toml
+[project.entry-points."nemo_evaluator.environments"]
+my_bench = "my_pkg.benchmarks"     # importing this module registers the benchmark(s)
+```
+
+If the entry point instead resolves directly to an `EvalEnvironment` subclass that
+did not self-register, it is adopted under the entry-point name.
+
+## Benchmark directories
+
+Ship a whole suite of `@benchmark` files as a package directory:
+
+```toml
+[project.entry-points."nemo_evaluator.benchmark_dirs"]
+my_suite = "my_pkg"          # every *.py in the package dir is loaded
+# or point at a subdirectory:
+my_suite = "my_pkg:benchmarks"
+```
+
+Every non-underscore `.py` in the resolved directory is imported via the same loader
+`--bench` uses, so each file's `@benchmark` / `@register` runs. A file that would
+shadow a built-in benchmark name is dropped with a warning.
+
+## Local development (no install)
+
+For unpublished code, import the module explicitly instead of installing it:
+
+```python
+from nemo_evaluator.scoring import import_scorer_modules
+from nemo_evaluator.environments import import_environment_modules
+
+import_scorer_modules(["my_pkg.scoring"])
+import_environment_modules(["my_pkg.benchmarks"])
+```
+
+These are the escape hatch for the entry-point groups: same registration, without
+packaging. A failed import is logged and skipped, never fatal.
+
+## How resolution works
+
+- `get_scorer(name)` / `list_scorers()` call `load_scorer_plugins()` on first miss.
+- `get_environment(name)` / `list_environments()` call `_ensure_builtins()`, which
+  loads built-ins, then `nemo_evaluator.environments` plugins, then
+  `nemo_evaluator.benchmark_dirs` directories.
+- Discovery is guarded so the entry-point set is scanned at most once per process.
