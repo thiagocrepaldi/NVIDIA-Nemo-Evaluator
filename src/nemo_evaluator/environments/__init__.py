@@ -14,7 +14,15 @@
 # limitations under the License.
 from nemo_evaluator.environments.base import EvalEnvironment, SeedResult, VerifyResult
 from nemo_evaluator.environments.custom import benchmark, scorer
-from nemo_evaluator.environments.registry import get_environment, list_environments, register
+from nemo_evaluator.environments.registry import (
+    BENCHMARK_DIR_ENTRY_POINT_GROUP,
+    ENVIRONMENT_ENTRY_POINT_GROUP,
+    discover_plugin_benchmark_dirs,
+    get_environment,
+    import_environment_modules,
+    list_environments,
+    register,
+)
 
 __all__ = [
     "EvalEnvironment",
@@ -25,4 +33,9 @@ __all__ = [
     "register",
     "get_environment",
     "list_environments",
+    # Plugin registration
+    "import_environment_modules",
+    "discover_plugin_benchmark_dirs",
+    "ENVIRONMENT_ENTRY_POINT_GROUP",
+    "BENCHMARK_DIR_ENTRY_POINT_GROUP",
 ]

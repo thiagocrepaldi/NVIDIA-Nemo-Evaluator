@@ -16,21 +16,35 @@
 
 from __future__ import annotations
 
+import importlib
+import importlib.metadata as _md
 import importlib.util
 import inspect
 import logging
 import re
 import sys
+from collections.abc import Callable
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from nemo_evaluator.environments.base import EvalEnvironment
 
 logger = logging.getLogger(__name__)
 
+#: Entry-point group external packages use to advertise benchmark environments.
+#: A distribution declares, in its ``pyproject.toml``::
+#:
+#:     [project.entry-points."nemo_evaluator.environments"]
+#:     my_bench = "my_pkg.benchmarks"     # module whose import runs @register/@benchmark
+#:
+#: The target is imported (its ``@register``/``@benchmark`` side effects run) the
+#: first time environments are resolved, so an installed package needs no wiring.
+ENVIRONMENT_ENTRY_POINT_GROUP = "nemo_evaluator.environments"
+
 _REGISTRY: dict[str, type[EvalEnvironment]] = {}
 _builtins_loaded = False
+_plugins_loaded = False
 _loaded_files: set[str] = set()
 
 _HOST_PORT_RE = re.compile(r"^[\w.\-]+:\d+$")
@@ -41,10 +55,162 @@ def _ensure_builtins() -> None:
     if not _builtins_loaded:
         _builtins_loaded = True
         import nemo_evaluator.benchmarks  # noqa: F401
+    _load_environment_plugins()
+    load_plugin_benchmark_dirs()
+
+
+def _load_environment_plugins() -> list[str]:
+    """Discover environments advertised via the ``nemo_evaluator.environments`` group.
+
+    Imports each advertised target so its ``@register``/``@benchmark`` side
+    effects populate ``_REGISTRY``. Runs at most once per process. Built-in names
+    always win: a plugin that registers a name already present is dropped and
+    warned. A single broken plugin is logged and skipped.
+
+    Returns the list of environment names newly registered from plugins.
+    """
+    global _plugins_loaded
+    if _plugins_loaded:
+        return []
+    _plugins_loaded = True
+
+    try:
+        entry_points = _md.entry_points(group=ENVIRONMENT_ENTRY_POINT_GROUP)
+    except Exception as exc:  # pragma: no cover - defensive
+        logger.warning("Failed to read entry points for %r: %s", ENVIRONMENT_ENTRY_POINT_GROUP, exc)
+        return []
+
+    protected = set(_REGISTRY)  # built-ins registered just above
+    discovered: list[str] = []
+    for ep in entry_points:
+        before = dict(_REGISTRY)
+        try:
+            target = ep.load()
+        except Exception as exc:  # noqa: BLE001 - one bad plugin must not abort discovery
+            logger.warning("Failed to load environment plugin %r: %s", ep.name, exc)
+            continue
+        # If the entry point resolves to an EvalEnvironment subclass that did not
+        # self-register via @register, adopt it under the entry-point name.
+        if isinstance(target, type) and ep.name.lower() not in _REGISTRY:
+            _REGISTRY[ep.name.lower()] = target
+            target.name = ep.name
+        for key in _REGISTRY:
+            if key in protected and _REGISTRY[key] is not before.get(key):
+                logger.warning("Environment plugin %r tried to override built-in %r; ignored.", ep.name, key)
+                _REGISTRY[key] = before[key]
+            elif key not in before:
+                discovered.append(key)
+
+    if discovered:
+        logger.info("Registered %d environment plugin(s): %s", len(discovered), ", ".join(sorted(set(discovered))))
+    return sorted(set(discovered))
+
+
+#: Entry-point group for distributing a *directory* of benchmark ``.py`` files as
+#: an installable package (the counterpart to passing ``--bench dir/*.py`` for each
+#: file). A distribution declares, in its ``pyproject.toml``::
+#:
+#:     [project.entry-points."nemo_evaluator.benchmark_dirs"]
+#:     my_suite = "my_pkg"          # package whose installed dir holds *.py benchmarks
+#:
+#: or points at a subpackage. Every ``.py`` in the resolved directory is imported
+#: via :func:`load_benchmark_file` so its ``@benchmark``/``@register`` runs.
+BENCHMARK_DIR_ENTRY_POINT_GROUP = "nemo_evaluator.benchmark_dirs"
+
+_benchmark_dirs_loaded = False
+
+
+def _resolve_package_dir(value: str) -> Path | None:
+    """Resolve an entry-point value to an on-disk directory.
+
+    Accepts an importable package/module name (its containing directory is used)
+    or, as a convenience, a ``package:subdir`` form pointing at a subdirectory of
+    the installed package. Returns None if it cannot be resolved to a real dir.
+    """
+    pkg, _, sub = value.partition(":")
+    try:
+        mod = importlib.import_module(pkg)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Benchmark-dir plugin package %r is not importable: %s", pkg, exc)
+        return None
+    mod_file = getattr(mod, "__file__", None)
+    if mod_file is None:
+        return None
+    base = Path(mod_file).parent
+    target = base / sub if sub else base
+    return target if target.is_dir() else None
+
+
+def discover_plugin_benchmark_dirs() -> list[Path]:
+    """Resolve benchmark directories advertised via ``nemo_evaluator.benchmark_dirs``.
+
+    Returns the list of existing directories contributed by installed packages.
+    Broken or unresolvable entries are logged and skipped. Discovery of the
+    entry-point set runs at most once per process.
+    """
+    global _benchmark_dirs_loaded
+    if _benchmark_dirs_loaded:
+        return []
+    _benchmark_dirs_loaded = True
+
+    try:
+        entry_points = _md.entry_points(group=BENCHMARK_DIR_ENTRY_POINT_GROUP)
+    except Exception as exc:  # pragma: no cover - defensive
+        logger.warning("Failed to read entry points for %r: %s", BENCHMARK_DIR_ENTRY_POINT_GROUP, exc)
+        return []
+
+    dirs: list[Path] = []
+    for ep in entry_points:
+        resolved = _resolve_package_dir(ep.value)
+        if resolved is not None:
+            dirs.append(resolved)
+    return dirs
+
+
+def load_plugin_benchmark_dirs() -> list[str]:
+    """Import every ``.py`` benchmark in each advertised benchmark directory.
+
+    Built-ins always win: a plugin file that would shadow a built-in name is
+    dropped inside :func:`load_benchmark_file` (which warns on shadowing).
+
+    Returns the sorted names newly registered from plugin directories.
+    """
+    newly: list[str] = []
+    for directory in discover_plugin_benchmark_dirs():
+        for py_file in sorted(directory.glob("*.py")):
+            if py_file.name.startswith("_"):
+                continue
+            try:
+                newly.extend(load_benchmark_file(str(py_file)))
+            except Exception as exc:  # noqa: BLE001 - one bad file must not abort the rest
+                logger.warning("Failed to load benchmark file %s: %s", py_file, exc)
+    if newly:
+        logger.info("Registered %d benchmark(s) from plugin dirs: %s", len(newly), ", ".join(sorted(set(newly))))
+    return sorted(set(newly))
+
+
+def import_environment_modules(module_names: list[str] | None) -> None:
+    """Import modules by name so their ``@register``/``@benchmark`` decorators run.
+
+    The explicit escape hatch for environments not installed as entry-point
+    plugins (e.g. a local module during development). A failed import is logged
+    and skipped rather than raised.
+    """
+    if not module_names:
+        return
+    for name in module_names:
+        name = name.strip()
+        if not name:
+            continue
+        try:
+            importlib.import_module(name)
+            logger.info("Imported environment module %r.", name)
+        except Exception as exc:  # noqa: BLE001 - tolerate bad module names
+            logger.warning("Failed to import environment module %r: %s", name, exc)
 
 
 def register(name: str):
-    def wrapper(cls: type["EvalEnvironment"]):
+    def wrapper(cls: type[EvalEnvironment]):
         _REGISTRY[name.lower()] = cls
         cls.name = name
         return cls
@@ -93,7 +259,7 @@ def load_benchmark_file(file_path: str) -> list[str]:
 # --- URI scheme factories (scheme://rest) ---
 
 
-def _make_gym(rest: str, **kwargs: Any) -> "EvalEnvironment":
+def _make_gym(rest: str, **kwargs: Any) -> EvalEnvironment:
     from nemo_evaluator.environments.gym import GymDataset, GymEnvironment, ManagedGymEnvironment
 
     protocol = kwargs.get("protocol", "evaluator")
@@ -122,7 +288,7 @@ def _make_gym(rest: str, **kwargs: Any) -> "EvalEnvironment":
     return ManagedGymEnvironment(nel_benchmark=rest, protocol=protocol, dataset=dataset)
 
 
-def _make_skills(rest: str, **kwargs: Any) -> "EvalEnvironment":
+def _make_skills(rest: str, **kwargs: Any) -> EvalEnvironment:
     from nemo_evaluator.environments.skills import SkillsEnvironment
 
     return SkillsEnvironment(
@@ -134,21 +300,21 @@ def _make_skills(rest: str, **kwargs: Any) -> "EvalEnvironment":
     )
 
 
-def _make_lm_eval(rest: str, **kwargs: Any) -> "EvalEnvironment":
+def _make_lm_eval(rest: str, **kwargs: Any) -> EvalEnvironment:
     from nemo_evaluator.environments.lm_eval import LMEvalEnvironment
 
     limit = kwargs.get("limit") or kwargs.get("num_examples")
     return LMEvalEnvironment(task_name=rest, num_fewshot=kwargs.get("num_fewshot"), limit=limit)
 
 
-def _make_vlmevalkit(rest: str, **kwargs: Any) -> "EvalEnvironment":
+def _make_vlmevalkit(rest: str, **kwargs: Any) -> EvalEnvironment:
     from nemo_evaluator.environments.vlmevalkit import VLMEvalKitEnvironment
 
     limit = kwargs.get("limit") or kwargs.get("num_examples")
     return VLMEvalKitEnvironment(dataset_name=rest, limit=limit)
 
 
-def _make_container(rest: str, **kwargs: Any) -> "EvalEnvironment":
+def _make_container(rest: str, **kwargs: Any) -> EvalEnvironment:
     from nemo_evaluator.environments.container import ContainerEnvironment
 
     if "#" in rest:
@@ -159,7 +325,7 @@ def _make_container(rest: str, **kwargs: Any) -> "EvalEnvironment":
     return ContainerEnvironment(image=image, task=task, legacy_params=user_params)
 
 
-def _make_harbor(rest: str, **kwargs: Any) -> "EvalEnvironment":
+def _make_harbor(rest: str, **kwargs: Any) -> EvalEnvironment:
     import os
 
     from nemo_evaluator.environments.harbor import (
@@ -191,7 +357,7 @@ def _make_harbor(rest: str, **kwargs: Any) -> "EvalEnvironment":
     )
 
 
-_URI_FACTORIES: dict[str, Callable[..., "EvalEnvironment"]] = {
+_URI_FACTORIES: dict[str, Callable[..., EvalEnvironment]] = {
     "gym": _make_gym,
     "skills": _make_skills,
     "lm-eval": _make_lm_eval,
@@ -201,7 +367,7 @@ _URI_FACTORIES: dict[str, Callable[..., "EvalEnvironment"]] = {
 }
 
 
-def _resolve_uri(uri: str, **kwargs: Any) -> "EvalEnvironment | None":
+def _resolve_uri(uri: str, **kwargs: Any) -> EvalEnvironment | None:
     for scheme, factory in _URI_FACTORIES.items():
         prefix = f"{scheme}://"
         if uri.startswith(prefix):
@@ -275,7 +441,7 @@ def _filter_init_kwargs(cls: type, kwargs: dict[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in kwargs.items() if k in accepted}
 
 
-def get_environment(name: str, **kwargs: Any) -> "EvalEnvironment":
+def get_environment(name: str, **kwargs: Any) -> EvalEnvironment:
     """Resolve an environment by name, URI, or .py file path.
 
     ``**kwargs`` are forwarded to the target environment constructor, filtered
